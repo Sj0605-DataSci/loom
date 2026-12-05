@@ -19,6 +19,18 @@ the environment and the feedback loops, not the code. loom applies the same idea
 Still missing for a full factory: a queue of research questions and the schedules that start runs from it
 ("accelerators").
 
+## Demo
+
+A small local model (qwen3 14B via ollama on a remote GPU box, reached through `ssh -L 11435:localhost:11434`):
+
+```sh
+loom -p "What OS and CPU is this machine?" --model ollama/qwen3:14b-q4_K_M --api-base http://localhost:11435/v1
+loom --model ollama/qwen3:14b-q4_K_M --api-base http://localhost:11435/v1   # full-screen TUI
+```
+
+![headless](demo/headless.png)
+![TUI](demo/tui.png)
+
 ## Use
 
 ```bash

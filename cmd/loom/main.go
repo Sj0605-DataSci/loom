@@ -13,8 +13,11 @@ import (
 	"path/filepath"
 	"strings"
 
+	"golang.org/x/term"
+
 	"github.com/Sj0605-DataSci/loom/internal/agent"
 	"github.com/Sj0605-DataSci/loom/internal/tools"
+	"github.com/Sj0605-DataSci/loom/internal/tui"
 	"github.com/Sj0605-DataSci/loom/internal/workspace"
 )
 
@@ -83,6 +86,7 @@ func agentCmd(args []string) error {
 	fs := flag.NewFlagSet("loom", flag.ContinueOnError)
 	task := fs.String("p", "", "run this task headless")
 	cont := fs.Bool("c", false, "continue the last session in this directory")
+	plain := fs.Bool("plain", false, "a line-based prompt instead of the full-screen interface")
 	var mf modelFlags
 	mf.register(fs)
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage+"\nflags:\n"); fs.PrintDefaults() }
@@ -99,18 +103,29 @@ func agentCmd(args []string) error {
 			return fmt.Errorf("no earlier session in %s", cwd)
 		}
 	}
-	out := os.Stdout
-	if *task != "" {
-		out = os.Stderr
+	full := *task == "" && !*plain && isTerminal(os.Stdin) && isTerminal(os.Stdout)
+	var display agent.Observer
+	bridge := &tui.Bridge{}
+	switch {
+	case full:
+		display = bridge
+	case *task != "":
+		display = newTerminal(os.Stderr)
+	default:
+		display = newTerminal(os.Stdout)
 	}
-	s, err := openSession(sessionSpec{Dir: dir, Config: mf.config(cwd), Display: newTerminal(out),
+	s, err := openSession(sessionSpec{Dir: dir, Config: mf.config(cwd), Display: display,
 		OnContext: contextFor(cwd)})
 	if err != nil {
 		return err
 	}
 	defer s.Close()
-	if *task != "" {
+	switch {
+	case *task != "":
 		return headless(s, *task)
+	case full:
+		return tui.Run(s, bridge, tui.Info{Version: version, Model: s.Cfg.Model, Provider: s.Cfg.Provider,
+			Cwd: cwd, Session: filepath.Base(s.Dir())})
 	}
 	return repl(s)
 }
@@ -178,6 +193,8 @@ func readMessage(in *bufio.Scanner) (string, bool) {
 	}
 	return "", false
 }
+
+func isTerminal(f *os.File) bool { return term.IsTerminal(int(f.Fd())) }
 
 func sessionsCmd() {
 	for _, d := range workspace.Sessions() {
