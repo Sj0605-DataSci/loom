@@ -28,8 +28,7 @@ loom -p "What OS and CPU is this machine?" --model ollama/qwen3:14b-q4_K_M --api
 loom --model ollama/qwen3:14b-q4_K_M --api-base http://localhost:11435/v1   # full-screen TUI
 ```
 
-![headless](demo/headless.png)
-![TUI](demo/tui.png)
+![demo](demo/demo.gif)
 
 ## Use
 
