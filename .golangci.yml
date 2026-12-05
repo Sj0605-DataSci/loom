@@ -1,0 +1,44 @@
+version: "2"
+
+linters:
+  default: standard # errcheck, govet, ineffassign, staticcheck, unused
+  enable:
+    - bodyclose       # HTTP response bodies are closed
+    - errorlint       # errors compared with errors.Is/As, wrapped with %w
+    - gocritic        # common Go mistakes and simplifications
+    - gocyclo         # functions small enough to read
+    - misspell
+    - nilerr          # no `return nil` after checking err != nil
+    - noctx           # HTTP requests carry a context
+    - perfsprint
+    - prealloc
+    - revive          # golint successor: naming, doc comments, idioms
+    - unconvert
+    - unparam         # parameters and results that never vary
+    - usestdlibvars   # http.MethodGet over "GET"
+    - wastedassign
+  settings:
+    gocyclo:
+      min-complexity: 20
+    errcheck:
+      # Best-effort writes to a terminal or a journal are not errors worth handling.
+      exclude-functions:
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
+        - (*os.File).Close
+        - (*encoding/json.Encoder).Encode
+    revive:
+      rules:
+        - name: exported
+          disabled: true # internal packages; comments where they say something
+        - name: package-comments
+          disabled: true
+  exclusions:
+    presets: [std-error-handling]
+    rules:
+      - path: _test\.go
+        linters: [errcheck, gocyclo, noctx, prealloc, unparam]
+
+formatters:
+  enable: [gofmt, goimports]

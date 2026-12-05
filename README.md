@@ -1,52 +1,97 @@
 # loom
 
-A research harness: FreeHand's design, NoteWeave's research mission, in one Go binary.
+loom is a research factory: agents that run research loops and pass through gates, so the work improves
+without anyone watching each step.
 
-- **FreeHand core**, ported from [microsoft/FreeHand](https://github.com/microsoft/FreeHand) (MIT; see
-  `LICENSE.freehand`). A ~250-word descriptive prompt, one `bash` tool, a `transcript.json` the model edits to manage
-  its own context, and a status line after every turn showing turn, context size, tokens, cost and time. There's no
-  plan mode, todo tool, sub-agents or automatic compaction.
-- **NoteWeave research**, from [noteweave-cli](https://github.com/Sj0605-DataSci/noteweave-cli):
-  - Its prompts ship as skills: `research-ideation`, `experiments`, `paper-writeup` (with ICBINB and ICML LaTeX
-    templates), `paper-review` (with few-shot reviews) and `paper-analysis`. The model sees one line per skill and
-    reads the full file when a task calls for it.
-  - Its tools are commands, not model tools: `loom tool papers search|bibtex`, `loom tool pdf`,
-    `loom tool datasets`.
-- **Filesystem choice is the model's.** `loom tool fs` reports the OS, `/dev/fuse`, macFUSE, and which of mcpfs,
-  s3fs, mount-s3, rclone and modal are installed. A one-line summary goes in the first message, so the model can
-  mount what fits or ask the person first.
+The term borrows from 2026's *software factories* (StrongDM, OpenAI's harness engineering, Addy Osmani). A software
+factory feeds a queue of intent through many agent loops and gates their output into production; engineers design
+the environment and the feedback loops, not the code. loom applies the same idea to research:
+
+| Software factory | loom |
+|---|---|
+| Agent loop | FreeHand's design in Go: a ~250-word prompt, one `bash` tool, a transcript the model edits, a meter |
+| Knowledge | NoteWeave's prompts as skills (ideation, experiments, writeup, review, paper analysis) and its tools as `loom tool` commands |
+| Infrastructure | any model (Claude, GPT, Ollama, vLLM, llama.cpp, Hugging Face, OpenRouter); Modal containers with GPUs; the filesystem the model chooses (`loom tool fs`: FUSE, mcpfs, S3) |
+| Gates | `loom eval`: suites of tasks with check scripts |
+| Feedback loop | `loom improve`: proposes prompt changes, keeps one only if a fail-closed gate says it scores better, and records every round in a ledger; `loom tool traces` + Unsloth fine-tune open models on the factory's own runs |
+| Observability | `journal.jsonl` and `manifest.json` per session; OpenTelemetry spans to any OTLP backend |
+
+Still missing for a full factory: a queue of research questions and the schedules that start runs from it
+("accelerators").
 
 ## Use
 
 ```bash
-go build -o bin/loom ./cmd/loom
-export ANTHROPIC_API_KEY=...            # or OPENAI_API_KEY with --model gpt-...
-bin/loom                                # interactive, in the current directory
-bin/loom -p "survey recent work on test-time training and propose 3 experiments"
-bin/loom -c                             # continue the last session here
-bin/loom --model qwen3:32b --api-base http://localhost:11434/v1 --api-key-env ""   # Ollama
-bin/loom tool --help
+make build                       # bin/loom; `make linux` adds the binary `loom modal` uploads
+export ANTHROPIC_API_KEY=...
+
+bin/loom                                         # interactive, in the current directory
+bin/loom -p "survey test-time training and propose 3 experiments"
+bin/loom -c                                      # continue the last session here
+bin/loom --model gpt-6.2-astra                   # OpenAI Responses API
+bin/loom --model ollama/qwen3:32b                # local, through Ollama
+bin/loom --model hf/Qwen/Qwen3-Coder-480B-A35B-Instruct   # Hugging Face Inference Providers (HF_TOKEN)
+bin/loom --model vllm/my-unsloth-tune            # a vLLM server on :8000
+bin/loom tool --help                             # papers, pdf, datasets, fs, traces
+
+bin/loom eval evals/ -j 4 -n 3                   # each task 3 times, 4 at once
+bin/loom improve evals/ --rounds 5               # stops at the first promotion for your approval; --auto keeps going
+bin/loom modal --gpu L4 --pip torch,unsloth -- "fine-tune on sft.jsonl with the finetune-unsloth skill"
 ```
 
-Optional keys:
-- `S2_API_KEY`: Semantic Scholar. Without it, requests share a public pool that is often rate-limited.
-- `TAVILY_API_KEY`: adds Kaggle and web results to dataset search.
+### Models
 
-`pdftotext` (poppler) extracts PDF text.
+The model name selects the provider: `claude-*` uses Anthropic, `gpt-*`/`o<N>` uses OpenAI, and a `PRESET/` prefix
+names any other. Presets are `anthropic`, `openai` (Responses), `openai-chat`, `ollama`, `vllm`, `llamacpp`, `hf`
+and `openrouter`. `--api-base` points any preset elsewhere.
 
-## Session layout
+On Claude, loom uses adaptive thinking at effort `high` (Opus 5.5 defaults to `medium`), streaming, prompt caching
+and server-side refusal fallbacks. Thinking blocks and OpenAI reasoning items stay in the transcript and go back
+unchanged.
 
-`~/.loom/sessions/<id>/` holds:
-- `prompt.md`
-- `config.json`
-- `transcript.json`: the model's editable context
-- `meta.json`: the meter
-- `log/journal.jsonl`: every call, tool call, edit and usage event
-- `log/outputs/`: full command outputs
-- `log/manifest.json`: one summary per session, for evals and self-improvement loops to read
+One caution about transcript editing: models with preserved thinking check that earlier history wasn't changed. If
+the API rejects an edited transcript, loom restores the last accepted one and tells the model.
 
-## Not yet
+### Evals
 
-These are not built yet: streaming output, OpenAI Responses API, extended-thinking defaults, a Modal sandbox
-runner, OpenTelemetry/Langfuse export, the eval suite, and the self-improvement loop. That loop will use a
-fail-closed promotion gate, an idea taken from AgentQuant.
+An eval suite is a directory with one folder per task:
+- `task.md`: what the agent is asked
+- `check.sh`: exits 0 when `$LOOM_EVAL_WORKDIR` holds the right result
+- optional `setup.sh`, `files/`, and `task.json` (`{"protected": true, "timeout_s": 1800, "max_cost_usd": 2}`)
+
+`loom improve` never promotes a candidate that makes a protected task worse, and a tie keeps the current prompt.
+
+### Tracing
+
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` (and `OTEL_EXPORTER_OTLP_HEADERS` if the backend needs auth). Each run becomes
+one trace: an `agent.run` span, plus a `chat` span per model call and an `execute_tool` span per command, with
+GenAI semantic-convention attributes. This works with Langfuse, Logfire, Jaeger, Tempo and Honeycomb.
+
+### Optional keys
+
+- `S2_API_KEY`: Semantic Scholar. Without it, requests share a rate-limited public pool.
+- `TAVILY_API_KEY`: Kaggle results in dataset search.
+- `HF_TOKEN`: Hugging Face models.
+- `OPENROUTER_API_KEY`: OpenRouter models.
+
+## Layout
+
+```
+cmd/loom/            CLI: flags, the REPL, terminal display, eval / improve / modal commands
+internal/agent/      the loop: Agent, Tool/Toolset, Bash, Store, Meter, Journal, events
+internal/provider/   model APIs: Anthropic, Chat Completions, Responses; streaming; presets
+internal/tools/      `loom tool` commands
+internal/workspace/  ~/.loom: sessions, skills, the context block
+internal/eval/       suites, checks, scores
+internal/rsi/        fail-closed gate, ledger, improvement loop
+internal/trace/      OTLP/JSON exporter
+internal/modal/      Modal app generator and runner
+assets/              system prompt and skills (NoteWeave prompts, LaTeX templates, Unsloth fine-tuning)
+```
+
+`make check` runs golangci-lint (`.golangci.yml`) and the tests with the race detector. The harness uses only the
+Go standard library. It calls model APIs over plain HTTP rather than through their SDKs, so a single transcript
+format moves between providers.
+
+FreeHand (MIT, `LICENSE.freehand`) supplied the design and the prompt. NoteWeave supplied the research prompts and
+tools.

@@ -2,48 +2,48 @@ package tools
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 )
 
-// FSProbe says what this machine can mount, so the model can choose (or ask the person) instead of the harness
-// deciding: a FUSE mount of MCP servers (mcpfs), an object store (s3fs, mountpoint-s3, rclone), or nothing.
+// FSProbe says what this machine can mount, so the model chooses (or asks the person) instead of the harness
+// deciding: MCP servers as files (mcpfs), an object store (s3fs, mountpoint-s3, rclone, gcsfuse), or nothing.
 type FSProbe struct {
 	OS, Arch    string
 	DevFuse     bool
-	Bins        map[string]string
 	MacFUSE     bool
 	InContainer bool
+	Bins        map[string]string // tool name -> path
 }
 
+var mountTools = []string{"mcpfs-fusefs", "fusermount3", "s3fs", "mount-s3", "rclone", "gcsfuse", "juicefs",
+	"modal", "docker"}
+
 func ProbeFS() FSProbe {
-	p := FSProbe{OS: runtime.GOOS, Arch: runtime.GOARCH, Bins: map[string]string{}}
-	_, err := os.Stat("/dev/fuse")
-	p.DevFuse = err == nil
-	for _, b := range []string{"mcpfs-fusefs", "fusermount3", "s3fs", "mount-s3", "rclone", "gcsfuse", "juicefs",
-		"modal", "docker"} {
+	p := FSProbe{OS: runtime.GOOS, Arch: runtime.GOARCH, Bins: map[string]string{},
+		DevFuse: exists("/dev/fuse"), InContainer: exists("/.dockerenv")}
+	for _, b := range mountTools {
 		if path, err := exec.LookPath(b); err == nil {
 			p.Bins[b] = path
 		}
 	}
 	if p.OS == "darwin" {
-		_, e1 := os.Stat("/Library/Filesystems/macfuse.fs")
-		_, e2 := os.Stat("/Library/Filesystems/fuse-t.fs")
-		p.MacFUSE = e1 == nil || e2 == nil
+		p.MacFUSE = exists("/Library/Filesystems/macfuse.fs") || exists("/Library/Filesystems/fuse-t.fs")
 	}
-	_, err = os.Stat("/.dockerenv")
-	p.InContainer = err == nil
 	return p
 }
 
-// Line is the one-line summary put in the session's environment block.
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// Line is the one-line summary in a session's environment block.
 func (p FSProbe) Line() string {
-	var have []string
-	for b := range p.Bins {
-		have = append(have, b)
-	}
 	fuse := "no FUSE"
 	switch {
 	case p.DevFuse:
@@ -51,18 +51,25 @@ func (p FSProbe) Line() string {
 	case p.MacFUSE:
 		fuse = "macFUSE/FUSE-T installed"
 	}
+	have := slices.Sorted(maps.Keys(p.Bins))
+	if len(have) == 0 {
+		have = []string{"none"}
+	}
 	return fmt.Sprintf("%s/%s, %s; mount tools on PATH: %s (details: loom tool fs)", p.OS, p.Arch, fuse,
-		orNone(strings.Join(sortStrings(have), ", ")))
+		strings.Join(have, ", "))
 }
 
 func (p FSProbe) Report() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "platform: %s/%s%s\n", p.OS, p.Arch, map[bool]string{true: " (container)", false: ""}[p.InContainer])
-	fmt.Fprintf(&b, "/dev/fuse: %v\n", p.DevFuse)
+	container := ""
+	if p.InContainer {
+		container = " (container)"
+	}
+	fmt.Fprintf(&b, "platform: %s/%s%s\n/dev/fuse: %v\n", p.OS, p.Arch, container, p.DevFuse)
 	if p.OS == "darwin" {
 		fmt.Fprintf(&b, "macFUSE or FUSE-T: %v\n", p.MacFUSE)
 	}
-	for _, k := range sortStrings(keys(p.Bins)) {
+	for _, k := range slices.Sorted(maps.Keys(p.Bins)) {
 		fmt.Fprintf(&b, "%s: %s\n", k, p.Bins[k])
 	}
 	b.WriteString("\nOptions:\n")
@@ -83,26 +90,7 @@ func (p FSProbe) Report() string {
 	return b.String()
 }
 
-func keys(m map[string]string) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	return out
-}
-
-func sortStrings(s []string) []string {
-	for i := 1; i < len(s); i++ {
-		for j := i; j > 0 && s[j] < s[j-1]; j-- {
-			s[j], s[j-1] = s[j-1], s[j]
-		}
-	}
-	return s
-}
-
-func orNone(s string) string {
-	if s == "" {
-		return "none"
-	}
-	return s
+func runFS(env Env, _ []string) error {
+	_, err := fmt.Fprint(env.Stdout, ProbeFS().Report())
+	return err
 }

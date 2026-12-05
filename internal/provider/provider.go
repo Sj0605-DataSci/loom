@@ -1,42 +1,52 @@
-// Package provider sends a transcript to a model API. The transcript has one format on disk, the one the model edits:
-// Anthropic-style messages ({"role", "content": [blocks]}), translated here for other APIs.
+// Package provider sends a transcript to a model API.
+//
+// The transcript has one format, the one on disk that the model edits: Anthropic-style messages
+// ({"role", "content": [blocks]}). Each API adapter translates from it and back.
 package provider
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
-	"io"
-	"mime"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
 
+// Block is one content block. It stays a map so fields an API adds (thinking signatures, reasoning items) survive a
+// round trip through the model's edits.
 type Block = map[string]any
 
+// Item is one message of the transcript.
 type Item struct {
 	Role    string  `json:"role"`
 	Content []Block `json:"content"`
 }
 
+// Tool is a tool's declaration as the model sees it.
 type Tool struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	Schema      map[string]any `json:"input_schema"`
+	Name        string
+	Description string
+	Schema      map[string]any
 }
+
+// DeltaKind says what a streamed fragment is.
+type DeltaKind string
+
+const (
+	DeltaText     DeltaKind = "text"
+	DeltaThinking DeltaKind = "thinking"
+)
 
 type Request struct {
 	Model     string
 	System    string
 	Items     []Item
 	Tools     []Tool
-	MaxTokens int
-	Effort    string // thinking effort, where the API takes one
+	MaxTokens int    // 0 = the adapter's default
+	Effort    string // reasoning effort; empty = the API's default
+	// OnDelta, when set, asks for a streamed response and receives its text as it arrives. The Response is the same
+	// either way.
+	OnDelta func(kind DeltaKind, text string)
 }
 
 type Usage struct {
@@ -46,131 +56,150 @@ type Usage struct {
 // Context is the size of the prompt the model just read.
 func (u Usage) Context() int { return u.Input + u.CacheRead + u.CacheWrite }
 
+type StopReason string
+
+const (
+	StopEndTurn   StopReason = "end_turn"
+	StopToolUse   StopReason = "tool_use"
+	StopMaxTokens StopReason = "max_tokens"
+	StopRefusal   StopReason = "refusal"
+)
+
 type Response struct {
-	Content    []Block // canonical blocks: text, tool_use, thinking
-	StopReason string  // end_turn | tool_use | max_tokens | refusal
+	Content    []Block // canonical blocks: text, tool_use, thinking, openai_reasoning
+	StopReason StopReason
 	Usage      Usage
 }
 
+// Provider is what the agent loop needs from a model API.
 type Provider interface {
 	Call(ctx context.Context, req Request) (*Response, error)
 }
 
-// APIError is an HTTP error from the model API.
-type APIError struct {
-	Status int
-	Body   string
+// API names a wire format.
+type API string
+
+const (
+	APIAnthropic       API = "anthropic"
+	APIOpenAIChat      API = "openai-chat"      // Chat Completions: OpenAI and every OpenAI-compatible server
+	APIOpenAIResponses API = "openai-responses" // OpenAI's Responses API
+)
+
+// Preset is a named endpoint: an API, its default base URL and the environment variable holding its key.
+type Preset struct {
+	API    API
+	Base   string
+	KeyEnv string // empty = no key (local servers)
 }
 
-func (e *APIError) Error() string {
-	return fmt.Sprintf("HTTP %d: %s", e.Status, truncate(e.Body, 2000))
+// Presets are the providers loom knows by name. Open-weight models run through ollama, vllm, llamacpp (llama.cpp's
+// server, e.g. a GGUF exported by Unsloth), hf (Hugging Face Inference Providers) or openrouter.
+var Presets = map[string]Preset{
+	"anthropic":        {APIAnthropic, "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"},
+	"openai":           {APIOpenAIResponses, "https://api.openai.com/v1", "OPENAI_API_KEY"},
+	"openai-chat":      {APIOpenAIChat, "https://api.openai.com/v1", "OPENAI_API_KEY"},
+	"ollama":           {APIOpenAIChat, "http://localhost:11434/v1", ""},
+	"vllm":             {APIOpenAIChat, "http://localhost:8000/v1", ""},
+	"llamacpp":         {APIOpenAIChat, "http://localhost:8080/v1", ""},
+	"hf":               {APIOpenAIChat, "https://router.huggingface.co/v1", "HF_TOKEN"},
+	"openrouter":       {APIOpenAIChat, "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"},
+	"openai-responses": {APIOpenAIResponses, "https://api.openai.com/v1", "OPENAI_API_KEY"},
 }
 
-func (e *APIError) Retryable() bool {
-	return e.Status == 408 || e.Status == 409 || e.Status == 429 || e.Status >= 500
+// Resolve splits a model spec into a preset name and the model the API is asked for. "ollama/qwen3:32b" and
+// "hf/Qwen/Qwen3-Coder-480B-A35B-Instruct" name their preset; a bare name is Claude on Anthropic, GPT on OpenAI.
+func Resolve(spec string) (preset, model string) {
+	if p, m, ok := strings.Cut(spec, "/"); ok {
+		if _, known := Presets[p]; known {
+			return p, m
+		}
+	}
+	switch {
+	case strings.HasPrefix(spec, "claude"):
+		return "anthropic", spec
+	case strings.HasPrefix(spec, "gpt-"), len(spec) > 1 && spec[0] == 'o' && spec[1] >= '0' && spec[1] <= '9':
+		return "openai", spec
+	}
+	return "ollama", spec
 }
 
-func New(kind, base, key string) (Provider, error) {
-	switch kind {
-	case "anthropic":
-		if base == "" {
-			base = "https://api.anthropic.com/v1"
-		}
-		return &Anthropic{Base: base, Key: key}, nil
-	case "openai-chat", "openai", "ollama":
-		if base == "" {
-			base = "https://api.openai.com/v1"
-		}
-		return &OpenAIChat{Base: base, Key: key}, nil
-	}
-	return nil, fmt.Errorf("unknown provider %q (anthropic | openai-chat)", kind)
+// Options configure New beyond the preset.
+type Options struct {
+	Base    string // overrides the preset's base URL
+	Key     string
+	Timeout time.Duration // per request; 0 = 30 minutes (thinking models take long turns)
+	// Fallbacks asks Anthropic to re-serve a refused request on another model (server-side refusal fallback).
+	Fallbacks bool
 }
 
-var client = &http.Client{Timeout: 15 * time.Minute}
-
-// post sends JSON and retries what a retry can fix: rate limits, overload, a dropped connection.
-func post(ctx context.Context, url string, headers map[string]string, body any) ([]byte, error) {
-	raw, err := json.Marshal(body)
-	if err != nil {
-		return nil, err
+// New builds the adapter for a preset.
+func New(preset string, o Options) (Provider, error) {
+	p, ok := Presets[preset]
+	if !ok {
+		return nil, fmt.Errorf("unknown provider %q (known: %s)", preset, strings.Join(presetNames(), ", "))
 	}
-	var last error
-	for attempt := 0; attempt < 6; attempt++ {
-		if attempt > 0 {
-			wait := time.Duration(1<<attempt) * time.Second
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(wait):
-			}
-		}
-		req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(raw))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("content-type", "application/json")
-		for k, v := range headers {
-			req.Header.Set(k, v)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			last = err
-			continue
-		}
-		data, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			last = err
-			continue
-		}
-		if resp.StatusCode >= 300 {
-			last = &APIError{Status: resp.StatusCode, Body: string(data)}
-			if last.(*APIError).Retryable() {
-				continue
-			}
-			return nil, last
-		}
-		return data, nil
+	timeout := o.Timeout
+	if timeout == 0 {
+		timeout = 30 * time.Minute
 	}
-	return nil, last
+	h := &httpClient{client: &http.Client{Timeout: timeout}, maxAttempts: 6}
+	base := strings.TrimRight(or(o.Base, p.Base), "/")
+	switch p.API {
+	case APIAnthropic:
+		return &anthropic{http: h, base: base, key: o.Key, fallbacks: o.Fallbacks}, nil
+	case APIOpenAIChat:
+		return &openAIChat{http: h, base: base, key: o.Key}, nil
+	case APIOpenAIResponses:
+		return &openAIResponses{http: h, base: base, key: o.Key}, nil
+	}
+	return nil, fmt.Errorf("preset %q has unknown API %q", preset, p.API)
 }
 
-// imageSource resolves an image block for sending. The model adds images by path ({"type":"image","path":...});
-// the bytes are read at send time so the transcript stays small and editable.
-func imageSource(b Block) (mediaType, data string, err error) {
-	if src, ok := b["source"].(map[string]any); ok {
-		mt, _ := src["media_type"].(string)
-		d, _ := src["data"].(string)
-		return mt, d, nil
+func presetNames() []string {
+	out := make([]string, 0, len(Presets))
+	for k := range Presets {
+		out = append(out, k)
 	}
-	p, _ := b["path"].(string)
-	if p == "" {
-		return "", "", fmt.Errorf("image block has neither path nor source")
-	}
-	raw, err := os.ReadFile(p)
-	if err != nil {
-		return "", "", err
-	}
-	mt := mime.TypeByExtension(strings.ToLower(filepath.Ext(p)))
-	if mt == "" {
-		mt = http.DetectContentType(raw)
-	}
-	return mt, base64.StdEncoding.EncodeToString(raw), nil
+	return out
 }
 
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
+func bearer(key string) map[string]string {
+	if key == "" {
+		return map[string]string{}
 	}
-	return s[:n] + "…"
+	return map[string]string{"Authorization": "Bearer " + key}
 }
 
-func str(v any) string { s, _ := v.(string); return s }
-
-func num(v any) int {
-	f, _ := v.(float64)
-	return int(f)
+func or(s, def string) string {
+	if s == "" {
+		return def
+	}
+	return s
 }
+
+func orInt(n, def int) int {
+	if n == 0 {
+		return def
+	}
+	return n
+}
+
+func str(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+// foreign reports whether a block belongs to another API and must not be sent to this one: thinking blocks only
+// verify with Anthropic, reasoning items only with OpenAI. They stay in the transcript for a switch back.
+func foreign(b Block, api API) bool {
+	switch str(b["type"]) {
+	case "thinking", "redacted_thinking":
+		return api != APIAnthropic
+	case "openai_reasoning":
+		return api != APIOpenAIResponses
+	}
+	return false
+}
+
+// InvalidJSONKey marks tool input whose arguments were not valid JSON; the raw text is its value.
+const InvalidJSONKey = "_invalid_json"

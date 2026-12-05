@@ -1,354 +1,356 @@
-// Package agent is the loop: send the transcript, run the bash calls, append the results, repeat until the model
-// replies without a tool call. Everything else (strategy, tools, memory) is the model's to decide.
+// Package agent is the loop: send the transcript, run the tool calls, append the results, repeat until the model
+// replies without a tool call. Strategy, tools built from bash, and what stays in context are the model's to decide.
 //
-// A session lives in a directory:
+// A session lives in a directory (see Store):
 //
 //	prompt.md         system prompt, loaded once at start
 //	config.json       settings
-//	transcript.json   what is sent to the model; rewritten after every turn. An edited file replaces the in-memory
-//	                  transcript before the next call (reverted, with the error shown, if the API rejects it)
-//	meta.json         meter and counters
-//	log/              journal.jsonl (every call/tool/note), outputs/ (full tool outputs), manifest.json, result.md
+//	transcript.json   what is sent to the model, rewritten after every turn. An edited file replaces the in-memory
+//	                  transcript before the next call; if the API rejects the edit, the last accepted one comes back
+//	meta.json         identity and meter
+//	log/              journal.jsonl (every event), outputs/ (full tool outputs), manifest.json
 package agent
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/Sj0605-DataSci/loom/internal/provider"
 )
 
-type Item = provider.Item
-type Block = provider.Block
+// Status is how a run ended.
+type Status string
 
-type Config struct {
-	Model              string  `json:"model"`
-	Provider           string  `json:"provider"`
-	APIBase            string  `json:"api_base"`
-	APIKeyEnv          string  `json:"api_key_env"`
-	Effort             string  `json:"effort"`
-	MaxOutputTokens    int     `json:"max_output_tokens"`
-	Workdir            string  `json:"workdir"`
-	BashTimeoutS       int     `json:"bash_timeout_s"`
-	ToolOutputMaxChars int     `json:"tool_output_max_chars"`
-	StatusLine         bool    `json:"status_line"`
-	MaxTurns           int     `json:"max_turns"`
-	MaxCostUSD         float64 `json:"max_cost_usd"`
-	ContextWindow      int     `json:"context_window"`
-	Pricing            *Price  `json:"pricing,omitempty"`
-}
+const (
+	StatusDone        Status = "done"
+	StatusInterrupted Status = "interrupted"
+	StatusMaxTurns    Status = "stopped_max_turns"
+	StatusMaxCost     Status = "stopped_max_cost"
+	StatusRefusal     Status = "stopped_refusal"
+	StatusError       Status = "error"
+)
 
-func DefaultConfig() Config {
-	return Config{Model: "claude-opus-5-5", Provider: "anthropic", APIKeyEnv: "ANTHROPIC_API_KEY", Effort: "",
-		BashTimeoutS: 120, ToolOutputMaxChars: 40000, StatusLine: true, MaxTurns: 1000, ContextWindow: 1_000_000}
-}
-
-// Event is what a display shows: model replies, tool calls, results, notes.
-type Event struct {
-	Kind string // assistant | tool_start | tool_end | note | usage
-	Text string
-	Data map[string]any
+// Deps is what an Agent is built from. Everything it talks to comes in here, so tests and other front ends can
+// substitute any part.
+type Deps struct {
+	Store     *Store
+	Config    Config
+	Provider  provider.Provider
+	Tools     Toolset
+	Prompt    string // the system prompt; {transcript_path} and {image_part} are filled in
+	Observers []Observer
 }
 
 type Agent struct {
-	Dir     string
-	Cfg     Config
-	Meta    Meta
-	Items   []Item
-	Prompt  string
-	OnEvent func(Event)
+	Cfg  Config
+	Meta Meta
 
-	prov     provider.Provider
+	store     *Store
+	prov      provider.Provider
+	tools     Toolset
+	observers []Observer
+	prompt    string
+
+	items    []provider.Item
+	saved    Transcript      // what this process last wrote
+	lastGood []provider.Item // the last transcript the API accepted
+	edited   bool            // items hold an edit the API has not yet accepted
 	notes    []string
-	savedSHA [32]byte
-	savedLen int
-	lastGood []byte
-	edited   bool
 }
 
-// Open loads or creates the session in dir.
-func Open(dir string, cfg Config, prompt string) (*Agent, error) {
-	for _, d := range []string{dir, filepath.Join(dir, "log", "outputs")} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			return nil, err
-		}
+// LoadConfig returns the session's config.json, or writes def there for a new session.
+func LoadConfig(s *Store, def Config) (Config, error) {
+	cfg := def
+	found, err := s.Load("config.json", &cfg)
+	if err != nil {
+		return def, err
 	}
-	a := &Agent{Dir: dir, Cfg: cfg, OnEvent: func(Event) {}}
-	if raw, err := os.ReadFile(a.path("config.json")); err == nil {
-		_ = json.Unmarshal(raw, &a.Cfg)
-	} else {
-		writeJSON(a.path("config.json"), a.Cfg)
+	if !found {
+		err = s.Save("config.json", def)
 	}
-	if raw, err := os.ReadFile(a.path("prompt.md")); err == nil {
-		prompt = string(raw)
-	} else {
-		os.WriteFile(a.path("prompt.md"), []byte(prompt), 0o644)
+	return cfg, err
+}
+
+func New(d Deps) (*Agent, error) {
+	if err := d.Config.Validate(); err != nil {
+		return nil, fmt.Errorf("config: %w", err)
 	}
-	a.Prompt = strings.ReplaceAll(prompt, "{transcript_path}", a.path("transcript.json"))
-	a.Prompt = strings.ReplaceAll(a.Prompt, "{image_part}", `{"type": "image", "path": "/abs/path.png"} in a user item's content`)
-	if raw, err := os.ReadFile(a.path("meta.json")); err == nil {
-		_ = json.Unmarshal(raw, &a.Meta)
-	} else {
-		a.Meta = Meta{ID: filepath.Base(dir), Cwd: a.Cfg.Workdir, Started: time.Now()}
-	}
-	a.Meta.runStart = time.Now()
-	a.Meta.Model = a.Cfg.Model
-	if raw, err := os.ReadFile(a.path("transcript.json")); err == nil {
-		var t struct {
-			Items []Item `json:"items"`
-		}
-		if err := json.Unmarshal(raw, &t); err != nil {
-			return nil, fmt.Errorf("transcript.json: %w", err)
-		}
-		a.Items, a.savedSHA, a.savedLen, a.lastGood = t.Items, sha256.Sum256(raw), len(t.Items), raw
-	}
-	key := ""
-	if a.Cfg.APIKeyEnv != "" {
-		key = os.Getenv(a.Cfg.APIKeyEnv)
-	}
-	p, err := provider.New(a.Cfg.Provider, a.Cfg.APIBase, key)
+	prompt, err := d.Store.ReadOrCreate("prompt.md", d.Prompt)
 	if err != nil {
 		return nil, err
 	}
-	a.prov = p
+	a := &Agent{Cfg: d.Config, store: d.Store, prov: d.Provider, tools: d.Tools, observers: d.Observers,
+		prompt: fillPrompt(prompt, d.Store.TranscriptPath())}
+	if _, err := d.Store.Load("meta.json", &a.Meta); err != nil {
+		return nil, err
+	}
+	if a.Meta.ID == "" {
+		a.Meta = Meta{ID: idOf(d.Store.Dir), Started: time.Now()}
+	}
+	t, err := d.Store.ReadTranscript()
+	if err != nil {
+		return nil, fmt.Errorf("transcript.json: %w", err)
+	}
+	a.items, a.saved, a.lastGood = t.Items, t, slices.Clone(t.Items)
 	return a, nil
 }
 
-func (a *Agent) path(name string) string { return filepath.Join(a.Dir, name) }
+func fillPrompt(p, transcript string) string {
+	return strings.NewReplacer("{transcript_path}", transcript,
+		"{image_part}", `{"type": "image", "path": "/abs/path.png"} in a user item's content`).Replace(p)
+}
 
-// Submit adds a person's message. The first one of a session carries the context block.
-func (a *Agent) Submit(text string) {
-	a.Items = append(a.Items, Item{Role: "user", Content: []Block{{"type": "text", "text": text}}})
-	a.journal("user", map[string]any{"text": text})
-	a.save()
+func idOf(dir string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(dir)))[:12]
+}
+
+// Empty reports whether the session has no messages yet.
+func (a *Agent) Empty() bool { return len(a.items) == 0 }
+
+func (a *Agent) Dir() string { return a.store.Dir }
+
+func (a *Agent) Prompt() string { return a.prompt }
+
+// Submit adds a person's message.
+func (a *Agent) Submit(text string) error {
+	a.items = append(a.items, provider.Item{Role: "user", Content: []provider.Block{{"type": "text", "text": text}}})
+	a.emit(EventUser, text, nil)
+	return a.save()
 }
 
 // Run calls the model and runs its tools until it replies without a tool call or a limit is reached.
-// Returns (status, final reply).
-func (a *Agent) Run(ctx context.Context) (string, string) {
-	start := a.Meta.Turn
-	defer a.finish()
-	for {
-		if a.Cfg.MaxTurns > 0 && a.Meta.Turn-start >= a.Cfg.MaxTurns {
-			return "stopped_max_turns", fmt.Sprintf("max_turns=%d reached", a.Cfg.MaxTurns)
+// It returns how the run ended and the model's final reply.
+func (a *Agent) Run(ctx context.Context) (status Status, reply string) {
+	a.Meta.Start()
+	a.emit(EventRunStart, "", map[string]any{"model": a.Cfg.Model, "provider": a.Cfg.Provider})
+	defer func() {
+		a.Meta.Stop()
+		a.Meta.Status = status
+		if err := a.finish(); err != nil {
+			a.emit(EventError, err.Error(), nil)
 		}
-		if a.Cfg.MaxCostUSD > 0 && a.Meta.CostUSD >= a.Cfg.MaxCostUSD {
-			return "stopped_max_cost", fmt.Sprintf("max_cost_usd=%g reached", a.Cfg.MaxCostUSD)
+		a.emit(EventRunEnd, reply, map[string]any{"status": status, "cost_usd": a.Meta.CostUSD})
+	}()
+	start := a.Meta.Turn
+	for {
+		if stop, why := a.limitReached(start); stop != "" {
+			return stop, why
 		}
 		if ctx.Err() != nil {
-			return "interrupted", ""
+			return StatusInterrupted, ""
 		}
 		a.adoptEdits("before the call")
 		a.flushNotes()
 		a.Meta.Turn++
-		resp, err := a.prov.Call(ctx, provider.Request{Model: a.Cfg.Model, System: a.Prompt, Items: a.Items,
-			Tools:     []provider.Tool{{Name: "bash", Description: bashDescription, Schema: bashTool}},
-			MaxTokens: a.Cfg.MaxOutputTokens, Effort: a.Cfg.Effort})
+		resp, err := a.call(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
-				return "interrupted", ""
+				return StatusInterrupted, ""
 			}
-			var ae *provider.APIError
-			// An edit the API refuses is put back to the last accepted transcript, and the model is told.
-			if errors.As(err, &ae) && (ae.Status == 400 || ae.Status == 422) && a.edited && a.lastGood != nil {
-				var t struct {
-					Items []Item `json:"items"`
-				}
-				if json.Unmarshal(a.lastGood, &t) == nil {
-					a.Items, a.edited = t.Items, false
-					a.notes = append(a.notes, "[harness] the API rejected your edited transcript; the last accepted "+
-						"transcript was restored. Error: "+trim(ae.Body, 1500))
-					a.journal("transcript_revert", map[string]any{"error": trim(ae.Body, 1500)})
-					a.save()
-					continue
-				}
+			if a.revertRejectedEdit(err) {
+				continue
 			}
-			a.journal("error", map[string]any{"error": err.Error()})
-			return "error", err.Error()
+			a.emit(EventError, err.Error(), nil)
+			return StatusError, err.Error()
 		}
 		a.edited = false
-		a.account(resp.Usage)
-		if resp.StopReason == "refusal" {
-			a.save()
-			return "stopped_refusal", "the model declined this turn; nothing from that response was kept"
+		a.lastGood = slices.Clone(a.items)
+		if resp.StopReason == provider.StopRefusal {
+			return StatusRefusal, "the model declined this turn; nothing from that response was kept"
 		}
-		a.Items = append(a.Items, Item{Role: "assistant", Content: resp.Content})
-		var calls []Block
-		for _, b := range resp.Content {
-			switch b["type"] {
-			case "text":
-				if t, _ := b["text"].(string); strings.TrimSpace(t) != "" {
-					a.journal("assistant", map[string]any{"text": t})
-					a.OnEvent(Event{Kind: "assistant", Text: t})
-				}
-			case "tool_use":
-				calls = append(calls, b)
-			}
-		}
-		var results []Block
-		for k, c := range calls {
-			input, _ := c["input"].(map[string]any)
-			a.Meta.ToolCalls++
-			a.journal("tool_call", map[string]any{"name": c["name"], "input": input})
-			a.OnEvent(Event{Kind: "tool_start", Data: input})
-			var out string
-			switch {
-			case c["name"] != "bash":
-				out = fmt.Sprintf("unknown tool %v", c["name"])
-			case input["_invalid_json"] != nil:
-				out = "bash: arguments are not valid JSON; the command was not run"
-			default:
-				out = a.runBash(ctx, input, k+1)
-			}
-			a.OnEvent(Event{Kind: "tool_end", Text: out})
-			results = append(results, Block{"type": "tool_result", "tool_use_id": c["id"], "content": out})
-			if ctx.Err() != nil { // the rest of the calls get a result too, so the transcript stays valid
-				for _, rest := range calls[k+1:] {
-					results = append(results, Block{"type": "tool_result", "tool_use_id": rest["id"],
-						"content": "[not run: interrupted by the person]"})
-				}
-				break
-			}
-		}
-		if len(results) > 0 {
-			a.Items = append(a.Items, Item{Role: "user", Content: results})
-		}
-		a.adoptEdits("mid-turn") // edited through bash during this turn: keep the edit
+		a.items = append(a.items, provider.Item{Role: "assistant", Content: resp.Content})
+		text, calls := a.digest(resp.Content)
+		a.runTools(ctx, calls)
+		a.adoptEdits("mid-turn") // an edit made through bash during this turn is kept
 		if a.Cfg.StatusLine {
 			a.notes = append(a.notes, a.Meta.StatusLine(a.Cfg.ContextWindow))
 		}
 		a.flushNotes()
-		a.save()
+		if err := a.save(); err != nil {
+			return StatusError, err.Error()
+		}
 		if ctx.Err() != nil {
-			return "interrupted", ""
+			return StatusInterrupted, ""
 		}
-		if len(calls) == 0 && resp.StopReason != "max_tokens" {
-			for _, b := range resp.Content {
-				if b["type"] == "text" {
-					t, _ := b["text"].(string)
-					return "done", t
-				}
+		// A reply cut off by the output limit is not the model's decision to stop: it gets another call.
+		if len(calls) == 0 && resp.StopReason != provider.StopMaxTokens {
+			return StatusDone, text
+		}
+	}
+}
+
+func (a *Agent) limitReached(start int) (Status, string) {
+	switch {
+	case a.Cfg.MaxTurns > 0 && a.Meta.Turn-start >= a.Cfg.MaxTurns:
+		return StatusMaxTurns, fmt.Sprintf("max_turns=%d reached", a.Cfg.MaxTurns)
+	case a.Cfg.MaxCostUSD > 0 && a.Meta.CostUSD >= a.Cfg.MaxCostUSD:
+		return StatusMaxCost, fmt.Sprintf("max_cost_usd=%g reached", a.Cfg.MaxCostUSD)
+	}
+	return "", ""
+}
+
+func (a *Agent) call(ctx context.Context) (*provider.Response, error) {
+	req := provider.Request{Model: a.Cfg.Model, System: a.prompt, Items: a.items, Tools: a.tools.Specs(),
+		MaxTokens: a.Cfg.MaxOutputTokens, Effort: a.Cfg.Effort}
+	if a.Cfg.Stream {
+		req.OnDelta = func(kind provider.DeltaKind, text string) {
+			a.emit(EventDelta, text, map[string]any{"kind": string(kind)})
+		}
+	}
+	a.emit(EventModelStart, "", nil)
+	resp, err := a.prov.Call(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	p, known := priceOf(a.Cfg)
+	a.Meta.Add(resp.Usage, p, known)
+	u := resp.Usage
+	a.emit(EventModelEnd, a.Meta.StatusLine(a.Cfg.ContextWindow), map[string]any{
+		"input": u.Input, "cache_read": u.CacheRead, "cache_write": u.CacheWrite, "output": u.Output,
+		"stop_reason": resp.StopReason, "cost_usd": a.Meta.CostUSD})
+	return resp, nil
+}
+
+// revertRejectedEdit puts back the last accepted transcript when the API refused one the model edited, and tells
+// the model. Models that check their earlier thinking (preserved thinking) can reject edits to history.
+func (a *Agent) revertRejectedEdit(err error) bool {
+	var apiErr *provider.APIError
+	if !a.edited || !errors.As(err, &apiErr) || (apiErr.Status != 400 && apiErr.Status != 422) {
+		return false
+	}
+	body := apiErr.Body
+	if len(body) > 1500 {
+		body = body[:1500]
+	}
+	a.items, a.edited = slices.Clone(a.lastGood), false
+	a.notes = append(a.notes, "[harness] the API rejected your edited transcript; the last accepted transcript "+
+		"was restored. Error: "+body)
+	a.emit(EventNote, "transcript edit rejected; reverted", map[string]any{"error": body})
+	return a.save() == nil
+}
+
+// digest reports the model's text and collects its tool calls.
+func (a *Agent) digest(content []provider.Block) (text string, calls []provider.Block) {
+	var texts []string
+	for _, b := range content {
+		switch b["type"] {
+		case "text":
+			if t, _ := b["text"].(string); strings.TrimSpace(t) != "" {
+				texts = append(texts, t)
+				a.emit(EventAssistant, t, nil)
 			}
-			return "done", ""
+		case "tool_use":
+			calls = append(calls, b)
 		}
 	}
+	return strings.Join(texts, "\n"), calls
 }
 
-func (a *Agent) account(u provider.Usage) {
-	m := &a.Meta
-	m.Context = u.Context()
-	m.Input += u.Input + u.CacheWrite
-	m.Cached += u.CacheRead
-	m.Output += u.Output
-	p, ok := priceOf(a.Cfg.Model, a.Cfg.Pricing)
-	m.CostKnown = ok
-	if ok {
-		m.CostUSD += (float64(u.Input)*p.In + float64(u.CacheRead)*p.Read + float64(u.CacheWrite)*p.Write +
-			float64(u.Output)*p.Out) / 1e6
+// runTools runs the calls in order. Every call gets a result, even after an interrupt, so the transcript stays
+// valid for the next request.
+func (a *Agent) runTools(ctx context.Context, calls []provider.Block) {
+	if len(calls) == 0 {
+		return
 	}
-	a.journal("usage", map[string]any{"input": u.Input, "cache_read": u.CacheRead, "cache_write": u.CacheWrite,
-		"output": u.Output, "cost_usd": m.CostUSD})
-	a.OnEvent(Event{Kind: "usage", Text: a.Meta.StatusLine(a.Cfg.ContextWindow)})
+	results := make([]provider.Block, 0, len(calls))
+	for i, c := range calls {
+		name, _ := c["name"].(string)
+		input, _ := c["input"].(map[string]any)
+		out := "[not run: interrupted by the person]"
+		if ctx.Err() == nil {
+			a.Meta.ToolCalls++
+			call := Call{Input: input, Turn: a.Meta.Turn, Index: i + 1, Output: a.store.OutputPath(a.Meta.Turn, i+1)}
+			a.emit(EventToolStart, "", map[string]any{"name": name, "input": input, "output": call.Output})
+			t0 := time.Now()
+			out = a.tools.Run(ctx, name, call)
+			a.emit(EventToolEnd, out, map[string]any{"name": name, "duration_s": time.Since(t0).Seconds()})
+		}
+		results = append(results, provider.Block{"type": "tool_result", "tool_use_id": c["id"], "content": out})
+	}
+	a.items = append(a.items, provider.Item{Role: "user", Content: results})
 }
 
-// Notes from the harness go to the model as text in a user item, merged into the last one when that is a user item,
-// so the API's role alternation holds.
+// flushNotes sends harness notes as text in a user item, merged into the last one when that is a user item so
+// roles keep alternating.
 func (a *Agent) flushNotes() {
 	if len(a.notes) == 0 {
 		return
 	}
-	b := Block{"type": "text", "text": strings.Join(a.notes, "\n")}
+	b := provider.Block{"type": "text", "text": strings.Join(a.notes, "\n")}
 	a.notes = nil
-	if n := len(a.Items); n > 0 && a.Items[n-1].Role == "user" {
-		a.Items[n-1].Content = append(a.Items[n-1].Content, b)
-	} else {
-		a.Items = append(a.Items, Item{Role: "user", Content: []Block{b}})
-	}
-}
-
-// adoptEdits takes up a transcript.json the model (or the person) changed. Items appended since it was written are
-// kept after the edited ones.
-func (a *Agent) adoptEdits(when string) {
-	raw, err := os.ReadFile(a.path("transcript.json"))
-	if err != nil || sha256.Sum256(raw) == a.savedSHA {
+	if n := len(a.items); n > 0 && a.items[n-1].Role == "user" {
+		a.items[n-1].Content = append(a.items[n-1].Content, b)
 		return
 	}
-	tail := append([]Item(nil), a.Items[min(a.savedLen, len(a.Items)):]...)
-	var t struct {
-		Items []Item `json:"items"`
+	a.items = append(a.items, provider.Item{Role: "user", Content: []provider.Block{b}})
+}
+
+// adoptEdits takes up a transcript.json the model or the person changed. Items appended since it was last written
+// are kept after the edited ones.
+func (a *Agent) adoptEdits(when string) {
+	t, err := a.store.ReadTranscript()
+	if t.Sum == a.saved.Sum || t.Raw == nil {
+		return
 	}
-	if err := json.Unmarshal(raw, &t); err != nil {
+	if err != nil {
 		a.notes = append(a.notes, fmt.Sprintf("[harness] transcript.json was edited but could not be loaded (%v); "+
 			"the previous transcript is used.", err))
-		a.savedSHA = sha256.Sum256(raw)
+		a.saved.Sum = t.Sum
 		return
 	}
-	before := a.savedLen
-	a.Items = append(t.Items, tail...)
-	a.savedSHA, a.savedLen, a.edited = sha256.Sum256(raw), len(t.Items), true
+	before := len(a.saved.Items)
+	tail := a.items[min(before, len(a.items)):]
+	a.items = append(slices.Clone(t.Items), tail...)
+	a.saved, a.edited = t, true
 	a.Meta.Edits++
-	a.notes = append(a.notes, fmt.Sprintf("[harness] loaded your edited transcript.json (%d -> %d items).", before, len(t.Items)))
-	a.journal("transcript_edit", map[string]any{"when": when, "before": before, "after": len(t.Items),
-		"bytes": len(raw)})
+	a.notes = append(a.notes, fmt.Sprintf("[harness] loaded your edited transcript.json (%d -> %d items).",
+		before, len(t.Items)))
+	a.emit(EventEdit, "", map[string]any{"when": when, "before": before, "after": len(t.Items), "bytes": len(t.Raw)})
 }
 
-func (a *Agent) save() {
-	raw := writeJSON(a.path("transcript.json"), map[string]any{"items": a.Items})
-	a.savedSHA, a.savedLen = sha256.Sum256(raw), len(a.Items)
-	if !a.edited {
-		a.lastGood = raw
+func (a *Agent) save() error {
+	t, err := a.store.WriteTranscript(a.items)
+	if err != nil {
+		return fmt.Errorf("saving transcript: %w", err)
 	}
-	writeJSON(a.path("meta.json"), a.Meta)
+	a.saved = t
+	return a.store.Save("meta.json", a.Meta)
 }
 
-func (a *Agent) finish() {
-	a.Meta.ElapsedPrev = a.Meta.elapsed().Seconds()
-	a.Meta.runStart = time.Now()
-	a.save()
-	// One record per session that a later run, a report or an eval can read without replaying the journal.
-	writeJSON(a.path("log/manifest.json"), map[string]any{
-		"session": a.Meta.ID, "model": a.Cfg.Model, "provider": a.Cfg.Provider, "workdir": a.Cfg.Workdir,
-		"prompt_sha256": fmt.Sprintf("%x", sha256.Sum256([]byte(a.Prompt))), "turns": a.Meta.Turn,
-		"tool_calls": a.Meta.ToolCalls, "transcript_edits": a.Meta.Edits, "cost_usd": a.Meta.CostUSD,
-		"tokens":    map[string]int{"input": a.Meta.Input, "cached": a.Meta.Cached, "output": a.Meta.Output},
-		"elapsed_s": a.Meta.ElapsedPrev, "status": a.Meta.Status, "updated": time.Now(),
+// finish saves the session and its manifest: one record per session that evals and reports read without
+// replaying the journal.
+func (a *Agent) finish() error {
+	if err := a.save(); err != nil {
+		return err
+	}
+	return a.store.Save("log/manifest.json", Manifest{
+		Session: a.Meta.ID, Dir: a.store.Dir, Model: a.Cfg.Model, Provider: a.Cfg.Provider, Workdir: a.Cfg.Workdir,
+		PromptSHA: fmt.Sprintf("%x", sha256.Sum256([]byte(a.prompt))), Status: a.Meta.Status, Meter: a.Meta.Meter,
+		Updated: time.Now(),
 	})
 }
 
-func (a *Agent) journal(kind string, fields map[string]any) {
-	fields["kind"], fields["t"], fields["turn"] = kind, time.Now().Format(time.RFC3339Nano), a.Meta.Turn
-	line, _ := json.Marshal(fields)
-	f, err := os.OpenFile(a.path("log/journal.jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	f.Write(append(line, '\n'))
+// Manifest is log/manifest.json.
+type Manifest struct {
+	Session   string    `json:"session"`
+	Dir       string    `json:"dir"`
+	Model     string    `json:"model"`
+	Provider  string    `json:"provider"`
+	Workdir   string    `json:"workdir"`
+	PromptSHA string    `json:"prompt_sha256"`
+	Status    Status    `json:"status"`
+	Updated   time.Time `json:"updated"`
+	Meter
 }
 
-func writeJSON(path string, v any) []byte {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", " ")
-	enc.Encode(v)
-	tmp := path + ".tmp"
-	os.WriteFile(tmp, buf.Bytes(), 0o644)
-	os.Rename(tmp, path)
-	return buf.Bytes()
-}
-
-func trim(s string, n int) string {
-	if len(s) > n {
-		return s[:n]
+func (a *Agent) emit(kind EventKind, text string, fields map[string]any) {
+	e := Event{Kind: kind, Time: time.Now(), Turn: a.Meta.Turn, Text: text, Fields: fields}
+	for _, o := range a.observers {
+		o.Observe(e)
 	}
-	return s
 }

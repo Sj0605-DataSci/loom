@@ -3,115 +3,188 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 )
 
-// OpenAIChat speaks Chat Completions: OpenAI, Ollama, vLLM, LiteLLM, OpenRouter and most local servers.
-type OpenAIChat struct{ Base, Key string }
+// openAIChat speaks Chat Completions: OpenAI, Ollama, vLLM, llama.cpp, Hugging Face, OpenRouter, LiteLLM.
+type openAIChat struct {
+	http      *httpClient
+	base, key string
+}
 
-func (o *OpenAIChat) Call(ctx context.Context, req Request) (*Response, error) {
-	msgs := []map[string]any{{"role": "system", "content": req.System}}
-	for _, it := range req.Items {
-		msgs = append(msgs, o.messages(it)...)
-	}
-	tools := make([]map[string]any, 0, len(req.Tools))
-	for _, t := range req.Tools {
-		tools = append(tools, map[string]any{"type": "function", "function": map[string]any{
-			"name": t.Name, "description": t.Description, "parameters": t.Schema}})
-	}
-	body := map[string]any{"model": req.Model, "messages": msgs, "tools": tools}
+type chatToolCall struct {
+	Index    int    `json:"index"`
+	ID       string `json:"id"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+type chatMessage struct {
+	Content   string         `json:"content"`
+	Reasoning string         `json:"reasoning_content"` // vLLM, DeepSeek, llama.cpp: thinking text, not sent back
+	Refusal   string         `json:"refusal"`
+	ToolCalls []chatToolCall `json:"tool_calls"`
+}
+
+type chatUsage struct {
+	Prompt     int `json:"prompt_tokens"`
+	Completion int `json:"completion_tokens"`
+	Details    struct {
+		Cached int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+}
+
+type chatResponse struct {
+	Choices []struct {
+		Message      chatMessage `json:"message"`
+		Delta        chatMessage `json:"delta"`
+		FinishReason string      `json:"finish_reason"`
+	} `json:"choices"`
+	Usage *chatUsage `json:"usage"`
+}
+
+func (o *openAIChat) Call(ctx context.Context, req Request) (*Response, error) {
+	body := map[string]any{"model": req.Model, "messages": ChatMessages(req.System, req.Items),
+		"tools": ChatTools(req.Tools)}
 	if req.MaxTokens > 0 {
 		body["max_completion_tokens"] = req.MaxTokens
 	}
 	if req.Effort != "" {
 		body["reasoning_effort"] = req.Effort
 	}
-	headers := map[string]string{}
-	if o.Key != "" {
-		headers["authorization"] = "Bearer " + o.Key
+	url := o.base + "/chat/completions"
+	if req.OnDelta == nil {
+		var r chatResponse
+		if err := o.http.postJSON(ctx, url, bearer(o.key), body, &r); err != nil {
+			return nil, err
+		}
+		if len(r.Choices) == 0 {
+			return nil, errors.New("response has no choices")
+		}
+		return canonicalChat(r.Choices[0].Message, r.Choices[0].FinishReason, r.Usage)
 	}
-	data, err := post(ctx, strings.TrimRight(o.Base, "/")+"/chat/completions", headers, body)
-	if err != nil {
+	body["stream"] = true
+	body["stream_options"] = map[string]any{"include_usage": true}
+	acc := &chatStream{onDelta: req.OnDelta}
+	if err := o.http.postSSE(ctx, url, bearer(o.key), body, acc.event); err != nil {
 		return nil, err
 	}
-	var r struct {
-		Choices []struct {
-			Message struct {
-				Content   string `json:"content"`
-				Refusal   string `json:"refusal"`
-				ToolCalls []struct {
-					ID       string `json:"id"`
-					Function struct {
-						Name      string `json:"name"`
-						Arguments string `json:"arguments"`
-					} `json:"function"`
-				} `json:"tool_calls"`
-			} `json:"message"`
-			FinishReason string `json:"finish_reason"`
-		} `json:"choices"`
-		Usage struct {
-			Prompt     int `json:"prompt_tokens"`
-			Completion int `json:"completion_tokens"`
-			Details    struct {
-				Cached int `json:"cached_tokens"`
-			} `json:"prompt_tokens_details"`
-		} `json:"usage"`
-	}
+	return canonicalChat(acc.msg, acc.finish, acc.usage)
+}
+
+// chatStream assembles streamed chunks into one message: text appends, tool calls are keyed by index.
+type chatStream struct {
+	onDelta func(DeltaKind, string)
+	msg     chatMessage
+	finish  string
+	usage   *chatUsage
+}
+
+func (s *chatStream) event(_ string, data []byte) error {
+	var r chatResponse
 	if err := json.Unmarshal(data, &r); err != nil {
-		return nil, fmt.Errorf("decoding response: %w", err)
+		return fmt.Errorf("stream chunk: %w", err)
 	}
-	if len(r.Choices) == 0 {
-		return nil, fmt.Errorf("response has no choices: %s", truncate(string(data), 500))
+	if r.Usage != nil {
+		s.usage = r.Usage
 	}
-	c := r.Choices[0]
-	out := &Response{Usage: Usage{Input: r.Usage.Prompt - r.Usage.Details.Cached, CacheRead: r.Usage.Details.Cached,
-		Output: r.Usage.Completion}}
-	if c.Message.Content != "" {
-		out.Content = append(out.Content, Block{"type": "text", "text": c.Message.Content})
-	}
-	for _, tc := range c.Message.ToolCalls {
-		var input any = map[string]any{}
-		if err := json.Unmarshal([]byte(tc.Function.Arguments), &input); err != nil {
-			input = map[string]any{"_invalid_json": tc.Function.Arguments}
+	for _, c := range r.Choices {
+		d := c.Delta
+		if d.Content != "" {
+			s.msg.Content += d.Content
+			s.onDelta(DeltaText, d.Content)
 		}
-		out.Content = append(out.Content, Block{"type": "tool_use", "id": tc.ID, "name": tc.Function.Name, "input": input})
+		if d.Reasoning != "" {
+			s.onDelta(DeltaThinking, d.Reasoning)
+		}
+		s.msg.Refusal += d.Refusal
+		for _, tc := range d.ToolCalls {
+			for len(s.msg.ToolCalls) <= tc.Index {
+				s.msg.ToolCalls = append(s.msg.ToolCalls, chatToolCall{Index: len(s.msg.ToolCalls)})
+			}
+			t := &s.msg.ToolCalls[tc.Index]
+			if tc.ID != "" {
+				t.ID = tc.ID
+			}
+			t.Function.Name += tc.Function.Name
+			t.Function.Arguments += tc.Function.Arguments
+		}
+		if c.FinishReason != "" {
+			s.finish = c.FinishReason
+		}
+	}
+	return nil
+}
+
+func canonicalChat(m chatMessage, finish string, u *chatUsage) (*Response, error) {
+	out := &Response{}
+	if u != nil {
+		out.Usage = Usage{Input: u.Prompt - u.Details.Cached, CacheRead: u.Details.Cached, Output: u.Completion}
+	}
+	if m.Content != "" {
+		out.Content = append(out.Content, Block{"type": "text", "text": m.Content})
+	}
+	for i, tc := range m.ToolCalls {
+		if tc.ID == "" { // some local servers omit ids; results are matched by id, so make one
+			tc.ID = fmt.Sprintf("call_%d", i)
+		}
+		out.Content = append(out.Content, toolUse(tc.ID, tc.Function.Name, tc.Function.Arguments))
 	}
 	switch {
-	case c.Message.Refusal != "":
-		out.StopReason = "refusal"
-	case c.FinishReason == "length":
-		out.StopReason = "max_tokens"
-	case len(c.Message.ToolCalls) > 0:
-		out.StopReason = "tool_use"
+	case m.Refusal != "":
+		out.StopReason = StopRefusal
+	case finish == "length":
+		out.StopReason = StopMaxTokens
+	case len(m.ToolCalls) > 0:
+		out.StopReason = StopToolUse
 	default:
-		out.StopReason = "end_turn"
+		out.StopReason = StopEndTurn
 	}
 	return out, nil
 }
 
-// messages turns one canonical item into Chat Completions messages: tool results become role "tool" messages.
-func (o *OpenAIChat) messages(it Item) []map[string]any {
-	var out []map[string]any
-	if it.Role == "assistant" {
-		var text []string
-		var calls []map[string]any
-		for _, b := range it.Content {
-			switch str(b["type"]) {
-			case "text":
-				text = append(text, str(b["text"]))
-			case "tool_use":
-				args, _ := json.Marshal(b["input"])
-				calls = append(calls, map[string]any{"id": str(b["id"]), "type": "function",
-					"function": map[string]any{"name": str(b["name"]), "arguments": string(args)}})
-			}
+// toolUse is the canonical block for a call whose arguments arrived as JSON text.
+func toolUse(id, name, args string) Block {
+	var input any = map[string]any{}
+	if strings.TrimSpace(args) != "" {
+		if err := json.Unmarshal([]byte(args), &input); err != nil {
+			input = map[string]any{InvalidJSONKey: args}
 		}
+	}
+	return Block{"type": "tool_use", "id": id, "name": name, "input": input}
+}
+
+// ChatMessages renders a transcript in Chat Completions form: the format of every OpenAI-compatible server, and of
+// the chat datasets fine-tuning libraries (Unsloth, TRL) train on.
+func ChatMessages(system string, items []Item) []map[string]any {
+	msgs := make([]map[string]any, 1, len(items)+1)
+	msgs[0] = map[string]any{"role": "system", "content": system}
+	for _, it := range items {
+		msgs = append(msgs, chatMessages(it)...)
+	}
+	return msgs
+}
+
+// chatMessages turns one canonical item into Chat Completions messages: tool results become role "tool" messages.
+func chatMessages(it Item) []map[string]any {
+	if it.Role == "assistant" {
+		text, calls := splitAssistant(it, APIOpenAIChat)
 		m := map[string]any{"role": "assistant", "content": strings.Join(text, "\n")}
 		if len(calls) > 0 {
-			m["tool_calls"] = calls
+			cs := make([]map[string]any, len(calls))
+			for i, c := range calls {
+				cs[i] = map[string]any{"id": c.ID, "type": "function",
+					"function": map[string]any{"name": c.Name, "arguments": c.Arguments}}
+			}
+			m["tool_calls"] = cs
 		}
 		return []map[string]any{m}
 	}
+	var out []map[string]any
 	var parts []map[string]any
 	for _, b := range it.Content {
 		switch str(b["type"]) {
@@ -121,19 +194,48 @@ func (o *OpenAIChat) messages(it Item) []map[string]any {
 		case "text":
 			parts = append(parts, map[string]any{"type": "text", "text": str(b["text"])})
 		case "image":
-			mt, data, err := imageSource(b)
+			img, err := resolveImage(b)
 			if err != nil {
-				parts = append(parts, map[string]any{"type": "text", "text": "[image could not be read: " + err.Error() + "]"})
+				parts = append(parts, unreadable(err))
 				continue
 			}
 			parts = append(parts, map[string]any{"type": "image_url",
-				"image_url": map[string]any{"url": "data:" + mt + ";base64," + data}})
+				"image_url": map[string]any{"url": "data:" + img.MediaType + ";base64," + img.Data}})
 		}
 	}
 	if len(parts) > 0 {
 		out = append(out, map[string]any{"role": "user", "content": parts})
 	}
 	return out
+}
+
+// ChatTools renders tool declarations in Chat Completions form.
+func ChatTools(ts []Tool) []map[string]any {
+	out := make([]map[string]any, len(ts))
+	for i, t := range ts {
+		out[i] = map[string]any{"type": "function", "function": map[string]any{
+			"name": t.Name, "description": t.Description, "parameters": t.Schema}}
+	}
+	return out
+}
+
+type call struct{ ID, Name, Arguments string }
+
+// splitAssistant takes the text and tool calls out of an assistant item, leaving what api cannot read.
+func splitAssistant(it Item, api API) (text []string, calls []call) {
+	for _, b := range it.Content {
+		if foreign(b, api) {
+			continue
+		}
+		switch str(b["type"]) {
+		case "text":
+			text = append(text, str(b["text"]))
+		case "tool_use":
+			args, _ := json.Marshal(b["input"]) // input came from JSON, so it re-encodes
+			calls = append(calls, call{ID: str(b["id"]), Name: str(b["name"]), Arguments: string(args)})
+		}
+	}
+	return text, calls
 }
 
 func resultText(c any) string {
